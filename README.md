@@ -26,7 +26,7 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that p
 ### From Source
 
 ```bash
-git clone https://github.com/yourusername/blink-mcp.git
+git clone https://github.com/blinkbitcoin/blink-mcp.git
 cd blink-mcp
 npm install
 npm run build
@@ -65,21 +65,6 @@ Add to your Claude Desktop configuration (`~/.config/claude/claude_desktop_confi
     "blink": {
       "command": "node",
       "args": ["/path/to/blink-mcp/dist/index.js"],
-      "env": {
-        "BLINK_API_KEY": "your_api_key_here"
-      }
-    }
-  }
-}
-```
-
-Or if installed globally via npm:
-
-```json
-{
-  "mcpServers": {
-    "blink": {
-      "command": "blink-mcp",
       "env": {
         "BLINK_API_KEY": "your_api_key_here"
       }
