@@ -296,6 +296,12 @@ function derivePreimageFromInvoice(invoice: string): string {
 const MACAROON_VERSION = 0x01;
 const CAVEAT_TYPE_EXPIRY = 0x01;
 const CAVEAT_TYPE_RESOURCE = 0x02;
+const KNOWN_CAVEAT_TYPES = new Set([CAVEAT_TYPE_EXPIRY, CAVEAT_TYPE_RESOURCE]);
+
+// Token TTL applied by l402_challenge_create when expiry_seconds is omitted.
+export const L402_DEFAULT_EXPIRY_SECONDS = 3600;
+// Blink accepts BTC invoice expiries up to 24 hours.
+const MAX_INVOICE_EXPIRY_MINUTES = 1440;
 
 function hmacSha256(key: Buffer, data: Buffer): Buffer {
   return crypto.createHmac("sha256", key).update(data).digest();
@@ -338,7 +344,7 @@ function decodeExpiryValue(buf: Buffer): number {
   return Number(buf.readBigUInt64BE(0));
 }
 
-function createMacaroon(opts: {
+export function createMacaroon(opts: {
   paymentHash: string;
   rootKey: Buffer;
   expirySeconds?: number | null;
@@ -384,6 +390,7 @@ function decodeMacaroon(opts: {
   paymentHash: string;
   expiresAt: number | null;
   resource: string | null;
+  invalidCaveat: boolean;
 } {
   const raw = Buffer.from(opts.macaroon, "base64url");
   if (raw.length < 1 + 32 + 32) {
@@ -405,12 +412,20 @@ function decodeMacaroon(opts: {
 
   let expiresAt: number | null = null;
   let resource: string | null = null;
+  let invalidCaveat = false;
+  const seen = new Set<number>();
   for (const c of caveats) {
+    // Unknown or repeated caveat types cannot be checked, so they fail the token.
+    if (!KNOWN_CAVEAT_TYPES.has(c.type) || seen.has(c.type)) {
+      invalidCaveat = true;
+      continue;
+    }
+    seen.add(c.type);
     if (c.type === CAVEAT_TYPE_EXPIRY) expiresAt = decodeExpiryValue(c.value);
     if (c.type === CAVEAT_TYPE_RESOURCE) resource = c.value.toString("utf8");
   }
 
-  return { signatureValid, paymentHash, expiresAt, resource };
+  return { signatureValid, paymentHash, expiresAt, resource, invalidCaveat };
 }
 
 function verifyPreimage(preimage: string, paymentHash: string): boolean {
@@ -423,22 +438,32 @@ function verifyPreimage(preimage: string, paymentHash: string): boolean {
   return hash.toLowerCase() === paymentHash.toLowerCase();
 }
 
-function checkCaveats(opts: {
+export function checkCaveats(opts: {
   expiresAt: number | null;
   resource: string | null;
   checkResource?: string | null;
+  invalidCaveat?: boolean;
   nowSeconds?: number;
-}): { expired: boolean; resourceMismatch: boolean; caveatsValid: boolean } {
+}): {
+  expired: boolean;
+  missingExpiry: boolean;
+  resourceMismatch: boolean;
+  invalidCaveat: boolean;
+  caveatsValid: boolean;
+} {
   const now = opts.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const missingExpiry = opts.expiresAt === null;
   const expired = opts.expiresAt !== null && now > opts.expiresAt;
-  const resourceMismatch =
-    opts.checkResource != null &&
-    opts.resource !== null &&
-    opts.resource !== opts.checkResource;
+  // Scoped tokens need a matching resource; unscoped tokens need none requested.
+  const resourceMismatch = (opts.checkResource ?? null) !== opts.resource;
+  const invalidCaveat = opts.invalidCaveat === true;
   return {
     expired,
+    missingExpiry,
     resourceMismatch,
-    caveatsValid: !expired && !resourceMismatch,
+    invalidCaveat,
+    caveatsValid:
+      !expired && !missingExpiry && !resourceMismatch && !invalidCaveat,
   };
 }
 
@@ -557,13 +582,17 @@ export const l402Tools = {
         .positive()
         .optional()
         .describe(
-          "Macaroon expiry in seconds from now (e.g. 3600 = 1 hour)",
+          "Token lifetime in seconds from now (default 3600 = 1 hour). The invoice " +
+            "expires with the token, capped at 24 hours.",
         ),
       resource: z
         .string()
+        .min(1)
         .optional()
         .describe(
-          "Resource identifier caveat (e.g. /api/v1/data). Token will only be valid for this path.",
+          "Resource identifier caveat (e.g. /api/v1/data). Token will only be valid for this path, " +
+            "and verify must be given the same resource. Without it, the token verifies only " +
+            "when no resource is requested.",
         ),
     }),
   },
@@ -572,7 +601,9 @@ export const l402Tools = {
     description:
       "Verify an L402 payment token submitted by a client. Checks three layers: " +
       "1) preimage proves payment (SHA-256), 2) HMAC signature proves authenticity, " +
-      "3) caveats (expiry, resource) are satisfied. Returns valid: true/false.",
+      "3) caveats (expiry, resource) are satisfied. Tokens without an expiry caveat " +
+      "are rejected, and a token scoped to a resource is valid only when that same " +
+      "resource is passed. Returns valid: true/false.",
     inputSchema: z.object({
       token: z
         .string()
@@ -590,9 +621,12 @@ export const l402Tools = {
         .describe("64-char hex preimage (alternative to token)"),
       resource: z
         .string()
+        .min(1)
         .optional()
         .describe(
-          "Expected resource identifier to check against the macaroon caveat",
+          "Expected resource identifier to check against the macaroon caveat. " +
+            "Required for tokens minted with a resource; a requested resource " +
+            "fails tokens minted without one.",
         ),
     }),
   },
@@ -1158,11 +1192,17 @@ export async function handleL402Tool(
         walletId = btcWallet.id;
       }
 
-      // Create invoice
+      const ttlSeconds = expiry_seconds ?? L402_DEFAULT_EXPIRY_SECONDS;
+
+      // Create invoice (expiresIn is in minutes, capped at Blink's maximum)
       const invoiceResult = await client.createLnInvoice({
         walletId,
         amount: amount_sats,
         memo: memo || `L402 challenge: ${amount_sats} sats`,
+        expiresIn: Math.min(
+          Math.ceil(ttlSeconds / 60),
+          MAX_INVOICE_EXPIRY_MINUTES,
+        ),
       });
 
       const inv = invoiceResult.lnInvoiceCreate;
@@ -1180,9 +1220,7 @@ export async function handleL402Tool(
       };
 
       // Compute expiry timestamp
-      const expiryTs = expiry_seconds
-        ? Math.floor(Date.now() / 1000) + expiry_seconds
-        : null;
+      const expiryTs = Math.floor(Date.now() / 1000) + ttlSeconds;
 
       // Create signed macaroon
       const rootKey = getRootKey();
@@ -1273,6 +1311,7 @@ export async function handleL402Tool(
         expiresAt: decoded.expiresAt,
         resource: decoded.resource,
         checkResource: resource || null,
+        invalidCaveat: decoded.invalidCaveat,
       });
 
       const valid =
@@ -1288,6 +1327,8 @@ export async function handleL402Tool(
         expiresAt: decoded.expiresAt,
         expired: caveatResult.expired,
         ...(caveatResult.resourceMismatch ? { resourceMismatch: true } : {}),
+        ...(caveatResult.missingExpiry ? { missingExpiry: true } : {}),
+        ...(caveatResult.invalidCaveat ? { invalidCaveat: true } : {}),
       };
     }
 
