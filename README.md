@@ -26,7 +26,7 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that p
 ### From Source
 
 ```bash
-git clone https://github.com/yourusername/blink-mcp.git
+git clone https://github.com/blinkbitcoin/blink-mcp.git
 cd blink-mcp
 npm install
 npm run build
@@ -65,21 +65,6 @@ Add to your Claude Desktop configuration (`~/.config/claude/claude_desktop_confi
     "blink": {
       "command": "node",
       "args": ["/path/to/blink-mcp/dist/index.js"],
-      "env": {
-        "BLINK_API_KEY": "your_api_key_here"
-      }
-    }
-  }
-}
-```
-
-Or if installed globally via npm:
-
-```json
-{
-  "mcpServers": {
-    "blink": {
-      "command": "blink-mcp",
       "env": {
         "BLINK_API_KEY": "your_api_key_here"
       }
@@ -351,6 +336,17 @@ rebinding is not fully closed: the host allowlist limits that exposure to hosts
 you trust, so only allowlist hosts whose DNS you trust. Cached L402 tokens
 are stored `0600`, and `l402_store get` masks payment secrets unless called
 with `reveal: true`.
+
+**L402 producer tokens.** `l402_challenge_create` always adds an expiry caveat:
+`expiry_seconds` defaults to 3600 (1 hour), and the invoice is created with the
+same lifetime, rounded up to whole minutes and capped at 24 hours.
+`l402_payment_verify` rejects tokens without an expiry caveat
+(`missingExpiry: true`) and tokens carrying an unknown or repeated caveat
+(`invalidCaveat: true`). A token minted with `resource` is valid only when
+verify is given that same `resource`; a token minted without one is valid only
+when no `resource` is passed (otherwise `resourceMismatch: true`). Tokens minted
+by earlier versions without `expiry_seconds` have no expiry caveat and stop
+verifying after upgrading; clients need to request a new challenge.
 
 **Webhooks.** A webhook receives a notification for every payment on the
 account, so registering one is treated like a spend: `add_webhook` and

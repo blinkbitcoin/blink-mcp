@@ -264,3 +264,358 @@ describe("l402_challenge_create", () => {
     assert.equal(result.resource, "/api/data");
   });
 });
+
+// ── Required caveats (resource + expiry) ─────────────────────────────────────
+
+type L402Module = typeof import("../src/tools/l402.js");
+
+const ROOT_KEY_BUF = Buffer.from(TEST_ROOT_KEY, "hex");
+
+// Hand-built macaroon: version 0x01 | paymentHash | TLV caveats | HMAC-SHA256.
+function signRawMacaroon(
+  paymentHash: string,
+  caveats: Array<{ type: number; value: Buffer }>,
+  rootKey: Buffer = ROOT_KEY_BUF,
+): string {
+  const tlv = caveats.map((c) => {
+    const len = Buffer.alloc(2);
+    len.writeUInt16BE(c.value.length);
+    return Buffer.concat([Buffer.from([c.type]), len, c.value]);
+  });
+  const body = Buffer.concat([
+    Buffer.from([0x01]),
+    Buffer.from(paymentHash, "hex"),
+    ...tlv,
+  ]);
+  const sig = crypto.createHmac("sha256", rootKey).update(body).digest();
+  return Buffer.concat([body, sig]).toString("base64url");
+}
+
+function expiryCaveat(ts: number) {
+  const value = Buffer.alloc(8);
+  value.writeBigUInt64BE(BigInt(ts));
+  return { type: 0x01, value };
+}
+
+function resourceCaveat(resource: string) {
+  return { type: 0x02, value: Buffer.from(resource, "utf8") };
+}
+
+const nowSec = () => Math.floor(Date.now() / 1000);
+
+describe("l402_payment_verify required caveats", () => {
+  let mod: L402Module;
+  let origEnv: string | undefined;
+  const nullClient = {} as Parameters<L402Module["handleL402Tool"]>[0];
+
+  before(async () => {
+    origEnv = process.env.BLINK_L402_ROOT_KEY;
+    process.env.BLINK_L402_ROOT_KEY = TEST_ROOT_KEY;
+    mod = await import("../src/tools/l402.js");
+  });
+
+  after(() => {
+    if (origEnv !== undefined) process.env.BLINK_L402_ROOT_KEY = origEnv;
+    else delete process.env.BLINK_L402_ROOT_KEY;
+  });
+
+  function mint(opts: { expiresAt?: number | null; resource?: string | null }) {
+    const pair = makePaymentPair();
+    const macaroon = mod.createMacaroon({
+      paymentHash: pair.paymentHash,
+      rootKey: ROOT_KEY_BUF,
+      expirySeconds: opts.expiresAt === undefined ? nowSec() + 600 : opts.expiresAt,
+      resource: opts.resource ?? null,
+    });
+    return { macaroon, ...pair };
+  }
+
+  async function verify(args: Record<string, unknown>) {
+    return (await mod.handleL402Tool(
+      nullClient,
+      "l402_payment_verify",
+      args,
+    )) as Record<string, unknown>;
+  }
+
+  it("accepts a scoped, matching, unexpired token", async () => {
+    const t = mint({ resource: "/a" });
+    const r = await verify({ token: `${t.macaroon}:${t.preimage}`, resource: "/a" });
+    assert.equal(r.valid, true);
+    assert.equal(r.caveatsValid, true);
+    assert.equal("resourceMismatch" in r, false);
+    assert.equal("missingExpiry" in r, false);
+    assert.equal("invalidCaveat" in r, false);
+  });
+
+  it("accepts an unscoped token when no resource is requested", async () => {
+    const t = mint({});
+    const r = await verify({ macaroon: t.macaroon, preimage: t.preimage });
+    assert.equal(r.valid, true);
+    assert.equal(r.caveatsValid, true);
+  });
+
+  it("rejects a scoped token verified against a different resource", async () => {
+    const t = mint({ resource: "/a" });
+    const r = await verify({ token: `${t.macaroon}:${t.preimage}`, resource: "/b" });
+    assert.equal(r.valid, false);
+    assert.equal(r.caveatsValid, false);
+    assert.equal(r.resourceMismatch, true);
+    assert.equal(r.preimageValid, true);
+    assert.equal(r.signatureValid, true);
+  });
+
+  it("rejects an unscoped token when a resource is requested", async () => {
+    const t = mint({});
+    const r = await verify({ token: `${t.macaroon}:${t.preimage}`, resource: "/a" });
+    assert.equal(r.valid, false);
+    assert.equal(r.caveatsValid, false);
+    assert.equal(r.resourceMismatch, true);
+  });
+
+  it("rejects a scoped token verified without a resource", async () => {
+    const t = mint({ resource: "/a" });
+    const r = await verify({ token: `${t.macaroon}:${t.preimage}` });
+    assert.equal(r.valid, false);
+    assert.equal(r.caveatsValid, false);
+    assert.equal(r.resourceMismatch, true);
+  });
+
+  it("rejects a paid, validly signed token with no expiry caveat", async () => {
+    const t = mint({ expiresAt: null, resource: "/a" });
+    const r = await verify({ token: `${t.macaroon}:${t.preimage}`, resource: "/a" });
+    assert.equal(r.preimageValid, true);
+    assert.equal(r.signatureValid, true);
+    assert.equal(r.valid, false);
+    assert.equal(r.caveatsValid, false);
+    assert.equal(r.missingExpiry, true);
+    assert.equal(r.expiresAt, null);
+  });
+
+  it("rejects an expired token", async () => {
+    const t = mint({ expiresAt: nowSec() - 10, resource: "/a" });
+    const r = await verify({ token: `${t.macaroon}:${t.preimage}`, resource: "/a" });
+    assert.equal(r.valid, false);
+    assert.equal(r.caveatsValid, false);
+    assert.equal(r.expired, true);
+  });
+
+  it("rejects a wrong preimage", async () => {
+    const t = mint({ resource: "/a" });
+    const other = makePaymentPair();
+    const r = await verify({ macaroon: t.macaroon, preimage: other.preimage, resource: "/a" });
+    assert.equal(r.valid, false);
+    assert.equal(r.preimageValid, false);
+    assert.equal(r.caveatsValid, true);
+  });
+
+  it("rejects a token signed with another root key", async () => {
+    const pair = makePaymentPair();
+    const macaroon = signRawMacaroon(
+      pair.paymentHash,
+      [expiryCaveat(nowSec() + 600), resourceCaveat("/a")],
+      Buffer.alloc(32, 0xcd),
+    );
+    const r = await verify({ macaroon, preimage: pair.preimage, resource: "/a" });
+    assert.equal(r.valid, false);
+    assert.equal(r.signatureValid, false);
+  });
+
+  it("rejects a token with an unknown caveat type", async () => {
+    const pair = makePaymentPair();
+    const macaroon = signRawMacaroon(pair.paymentHash, [
+      expiryCaveat(nowSec() + 600),
+      resourceCaveat("/a"),
+      { type: 0x03, value: Buffer.from("x") },
+    ]);
+    const r = await verify({ macaroon, preimage: pair.preimage, resource: "/a" });
+    assert.equal(r.signatureValid, true);
+    assert.equal(r.preimageValid, true);
+    assert.equal(r.valid, false);
+    assert.equal(r.caveatsValid, false);
+    assert.equal(r.invalidCaveat, true);
+  });
+
+  it("rejects a token with a repeated resource caveat", async () => {
+    const pair = makePaymentPair();
+    const macaroon = signRawMacaroon(pair.paymentHash, [
+      expiryCaveat(nowSec() + 600),
+      resourceCaveat("/a"),
+      resourceCaveat("/b"),
+    ]);
+    for (const resource of ["/a", "/b"]) {
+      const r = await verify({ macaroon, preimage: pair.preimage, resource });
+      assert.equal(r.valid, false);
+      assert.equal(r.caveatsValid, false);
+      assert.equal(r.invalidCaveat, true);
+    }
+  });
+
+  it("rejects a token with a repeated expiry caveat", async () => {
+    const pair = makePaymentPair();
+    const macaroon = signRawMacaroon(pair.paymentHash, [
+      expiryCaveat(nowSec() - 10),
+      expiryCaveat(nowSec() + 600),
+    ]);
+    const r = await verify({ macaroon, preimage: pair.preimage });
+    assert.equal(r.valid, false);
+    assert.equal(r.caveatsValid, false);
+    assert.equal(r.invalidCaveat, true);
+  });
+
+  it("verify schema rejects an empty resource", () => {
+    const schema = mod.l402Tools.l402_payment_verify.inputSchema;
+    assert.equal(schema.safeParse({ token: "m:p", resource: "" }).success, false);
+    assert.equal(schema.safeParse({ token: "m:p", resource: "/a" }).success, true);
+  });
+});
+
+describe("checkCaveats", () => {
+  let checkCaveats: L402Module["checkCaveats"];
+
+  before(async () => {
+    ({ checkCaveats } = await import("../src/tools/l402.js"));
+  });
+
+  const now = 1_700_000_000;
+
+  it("passes a scoped, matching, unexpired token", () => {
+    const r = checkCaveats({ expiresAt: now + 1, resource: "/a", checkResource: "/a", nowSeconds: now });
+    assert.deepEqual(r, {
+      expired: false,
+      missingExpiry: false,
+      resourceMismatch: false,
+      invalidCaveat: false,
+      caveatsValid: true,
+    });
+  });
+
+  it("fails when the expiry caveat is missing", () => {
+    const r = checkCaveats({ expiresAt: null, resource: null, nowSeconds: now });
+    assert.equal(r.missingExpiry, true);
+    assert.equal(r.expired, false);
+    assert.equal(r.caveatsValid, false);
+  });
+
+  it("fails when the token resource and the requested resource differ in presence", () => {
+    assert.equal(
+      checkCaveats({ expiresAt: now + 1, resource: null, checkResource: "/a", nowSeconds: now }).resourceMismatch,
+      true,
+    );
+    assert.equal(
+      checkCaveats({ expiresAt: now + 1, resource: "/a", checkResource: null, nowSeconds: now }).resourceMismatch,
+      true,
+    );
+    assert.equal(
+      checkCaveats({ expiresAt: now + 1, resource: "/a", nowSeconds: now }).resourceMismatch,
+      true,
+    );
+    assert.equal(
+      checkCaveats({ expiresAt: now + 1, resource: null, nowSeconds: now }).caveatsValid,
+      true,
+    );
+  });
+
+  it("fails on an invalid caveat even when the rest passes", () => {
+    const r = checkCaveats({ expiresAt: now + 1, resource: null, invalidCaveat: true, nowSeconds: now });
+    assert.equal(r.invalidCaveat, true);
+    assert.equal(r.caveatsValid, false);
+  });
+
+  it("treats the expiry second itself as still valid", () => {
+    assert.equal(checkCaveats({ expiresAt: now, resource: null, nowSeconds: now }).caveatsValid, true);
+    assert.equal(checkCaveats({ expiresAt: now - 1, resource: null, nowSeconds: now }).expired, true);
+  });
+});
+
+describe("l402_challenge_create default expiry", () => {
+  let mod: L402Module;
+  let origEnv: string | undefined;
+
+  before(async () => {
+    origEnv = process.env.BLINK_L402_ROOT_KEY;
+    process.env.BLINK_L402_ROOT_KEY = TEST_ROOT_KEY;
+    mod = await import("../src/tools/l402.js");
+  });
+
+  after(() => {
+    if (origEnv !== undefined) process.env.BLINK_L402_ROOT_KEY = origEnv;
+    else delete process.env.BLINK_L402_ROOT_KEY;
+  });
+
+  function mockClient(paymentHash: string, calls: Array<Record<string, unknown>>) {
+    return {
+      getWallets: async () => ({
+        me: { defaultAccount: { wallets: [{ id: "w1", walletCurrency: "BTC" }] } },
+      }),
+      createLnInvoice: async (input: Record<string, unknown>) => {
+        calls.push(input);
+        return {
+          lnInvoiceCreate: {
+            invoice: { paymentRequest: "lnbc10n1fake", paymentHash, satoshis: 1 },
+            errors: [],
+          },
+        };
+      },
+    } as unknown as Parameters<L402Module["handleL402Tool"]>[0];
+  }
+
+  it("applies a 3600 s TTL and a 60 minute invoice when expiry_seconds is omitted", async () => {
+    const pair = makePaymentPair();
+    const calls: Array<Record<string, unknown>> = [];
+    const before = nowSec();
+    const result = (await mod.handleL402Tool(
+      mockClient(pair.paymentHash, calls),
+      "l402_challenge_create",
+      { amount_sats: 1 },
+    )) as Record<string, unknown>;
+    const after = nowSec();
+
+    assert.equal(mod.L402_DEFAULT_EXPIRY_SECONDS, 3600);
+    assert.equal(result.success, true);
+    const expiresAt = result.expiresAt as number;
+    assert.ok(expiresAt >= before + 3600 && expiresAt <= after + 3600);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].expiresIn, 60);
+
+    // The macaroon carries the expiry caveat and verifies as an unscoped token.
+    const r = (await mod.handleL402Tool(
+      {} as Parameters<L402Module["handleL402Tool"]>[0],
+      "l402_payment_verify",
+      { macaroon: result.macaroon, preimage: pair.preimage },
+    )) as Record<string, unknown>;
+    assert.equal(r.valid, true);
+    assert.equal(r.expiresAt, expiresAt);
+  });
+
+  it("rounds an explicit expiry_seconds up to whole invoice minutes, capped at 24 h", async () => {
+    for (const [expiry_seconds, expiresIn] of [
+      [90, 2],
+      [60, 1],
+      [1, 1],
+      [7200, 120],
+      [86400, 1440],
+      [86401, 1440],
+      [7 * 86400, 1440],
+    ]) {
+      const pair = makePaymentPair();
+      const calls: Array<Record<string, unknown>> = [];
+      const before = nowSec();
+      const result = (await mod.handleL402Tool(
+        mockClient(pair.paymentHash, calls),
+        "l402_challenge_create",
+        { amount_sats: 1, expiry_seconds, resource: "/a" },
+      )) as Record<string, unknown>;
+      assert.equal(calls[0].expiresIn, expiresIn);
+      assert.ok((result.expiresAt as number) >= before + expiry_seconds);
+      assert.ok((result.expiresAt as number) <= nowSec() + expiry_seconds);
+    }
+  });
+
+  it("mint schema rejects an empty resource", () => {
+    const schema = mod.l402Tools.l402_challenge_create.inputSchema;
+    assert.equal(schema.safeParse({ amount_sats: 1, resource: "" }).success, false);
+    assert.equal(schema.safeParse({ amount_sats: 1, resource: "/a" }).success, true);
+    assert.equal(schema.safeParse({ amount_sats: 1 }).success, true);
+  });
+});
